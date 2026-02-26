@@ -7,9 +7,12 @@ import time
 from playsound import playsound
 import threading
 import random
+import os
+import multiprocessing
+import matplotlib.pyplot as plt
 
-
-
+global type_audio
+global p
 
 def letterbox_resize(image, size, bg_color):
     if isinstance(image, str):
@@ -101,17 +104,59 @@ def nms(dets, thresh):
 
     return keep
 
-t = []
+def playy(filename):
+    playsound(filename)
 
-def alert(filename):
-    print (len(threading.enumerate()))
-    if len(threading.enumerate()) == 1:
-        t = threading.Thread(target=playsound, args=(filename,), daemon=True)
-        t.start()
+
+def audio_run(filename, new_type_audio):
+    global p
+    global type_audio
+
+    print (type_audio, new_type_audio)
+
+    if type_audio == 0 and new_type_audio == 1:
+        p.terminate()
+        type_audio = 1
+
+    if type_audio == 1 and new_type_audio == 0 and p.is_alive():
+        type_audio = 0
+        return
+
+
+    if type_audio == 0 and not p.is_alive():
+        # os.environ['DISPLAY'] = ':0'
+        p = multiprocessing.Process(target=playy, args=("radio.mp3",))
+        p.start()
+        # t = threading.Thread(target=playsound, args=("radio.mp3",), daemon=True)
+        # t.start()
+    if type_audio == 1 and not p.is_alive():
+        # os.environ['DISPLAY'] = ':0'
+        p = multiprocessing.Process(target=playy, args=(filename,))
+        p.start()
+        # t = threading.Thread(target=playsound, args=(filename,), daemon=True)
+        # t.start()
+
+def buildGauss(frame, levels):
+    pyramid = [frame]
+    for level in range(levels):
+        frame = cv2.pyrDown(frame)
+        pyramid.append(frame)
+    return pyramid
+
+def reconstructFrame(pyramid, index, levels):
+    filteredFrame = pyramid[index]
+    for level in range(levels):
+        filteredFrame = cv2.pyrUp(filteredFrame)
+    filteredFrame = filteredFrame[:videoHeight, :videoWidth]
+    return filteredFrame
+
 
 
 if __name__ == '__main__':
     cap = cv2.VideoCapture(0)
+
+    # cv2.namedWindow("165", cv2.WND_PROP_FULLSCREEN)          
+    # cv2.setWindowProperty("165", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
     rknn_eye = RKNN(verbose=True)   
     rknn_eye.load_rknn("oce_net.rknn")
@@ -127,8 +172,40 @@ if __name__ == '__main__':
     model_height, model_width = (320, 320)
 
     open_eye_time = time.time()
+    leye_isopen = 0
+    reye_isopen = 0
+
+    prev_frame_time = 0
+
+    levels = 3
+    alpha = 170
+    minFrequency = 1.0
+    maxFrequency = 2.0
+    bufferSize = 150
+    bufferIndex = 0
+    bpmCalculationFrequency = 15
+    bpmBufferIndex = 0
+    bpmBufferSize = 10
+    bpmBuffer = np.zeros((bpmBufferSize))
+
+
+    firstFrame = np.zeros((128, 128, 3))
+    firstGauss = buildGauss(firstFrame, levels+1)[levels]
+    videoGauss = np.zeros((bufferSize, 16, 16, 3))
+    fourierTransformAvg = np.zeros((bufferSize))
+
+    frequencies = 25 * np.arange(bufferSize) / (1.0*bufferSize)
+    mask = (frequencies >= minFrequency) & (frequencies <= maxFrequency)
+    
+    k=0
+    type_audio = 0
+    p = multiprocessing.Process(target=playy, args=("radio.mp3",))
+    p.start()
 
     while (True):
+
+        # new_frame_time = time.time()
+
         ret, img = cap.read()
 
         h,w,_ = img.shape
@@ -173,16 +250,51 @@ if __name__ == '__main__':
         landmarks = landmarks[keep]
         dets = np.concatenate((dets, landmarks), axis=1)
 
-      
-        for data in dets:
-            if data[4] < 0.8:
+        fwmax = -1
+        ind = -1
+        for i,_data in enumerate(dets):
+
+            if _data[4] < 0.8:
                 continue
-            data = list(map(int, data))
+            _data = list(map(int, _data))
+            fw = _data[2]-_data[0]
+            fh = _data[3]-_data[1]
+            if fw > fwmax:
+                fwmax = fw
+                ind = i
+        if ind != -1:
+
+            data = list(map(int,dets[ind]))
             cv2.rectangle(img, (data[0], data[1]),
                           (data[2], data[3]), (0, 0, 255), 2)
 
+            
             fw = data[2]-data[0]
             fh = data[3]-data[1]
+
+            hb_frame = img[data[1] + int(fh*0.2):data[1] + fh//2, data[0] + int(fw*0.1): data[2] - int(fw*0.1), :]
+            hb_frame = cv2.resize(hb_frame, (128,128))
+            videoGauss[bufferIndex] = buildGauss(hb_frame, levels+1)[levels]
+            fourierTransform = np.fft.fft(videoGauss, axis=0)
+
+            fourierTransform[mask == False] = 0
+
+            if bufferIndex % bpmCalculationFrequency == 0:
+                k += 1
+                for buf in range(bufferSize):
+                    fourierTransformAvg[buf] = np.real(fourierTransform[buf]).mean()
+                hz = frequencies[np.argmax(fourierTransformAvg)]
+                bpm = 60.0 * hz
+                bpmBuffer[bpmBufferIndex] = bpm
+                bpmBufferIndex = (bpmBufferIndex + 1) % bpmBufferSize
+
+            bufferIndex = (bufferIndex + 1) % bufferSize
+            if k > bpmBufferSize:
+                bpm = bpmBuffer.mean()                
+                if bpm > 150 or bpm < 50:
+                    cv2.putText(img, "BPM: %d" % bpmBuffer.mean(), (10,50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0,0,255), 2)
+                else:
+                    cv2.putText(img, "BPM: %d" % bpmBuffer.mean(), (10,50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,0), 2)
 
             # landmarks
             # cv2.circle(img, (data[5], data[6]), 1, (0, 0, 255), 5)
@@ -193,6 +305,7 @@ if __name__ == '__main__':
 
             leye_centre = (data[5], data[6])
             reye_centre = (data[7], data[8])
+
 
             rx = int(reye_centre[0] - fw*0.18)
             ry = int(reye_centre[1] - fw*0.18)
@@ -222,27 +335,49 @@ if __name__ == '__main__':
 
             outputs = rknn_eye.inference(inputs=[src], data_format=['nchw'])
 
-            if outputs[0][1][0] * 0.1<outputs[0][1][1]:
+            if outputs[0][1][0] * 0.1<outputs[0][1][1]:                
+                leye_isopen = leye_isopen + 1 if leye_isopen < 10 else 10
+                
+            else:
+                leye_isopen = leye_isopen - 1 if leye_isopen > 0 else 0
+                
+            if outputs[0][0][0] * 0.1<outputs[0][0][1]:
+                reye_isopen = reye_isopen + 1 if reye_isopen < 10 else 10
+                open_eye_time = time.time()
+            else:
+                reye_isopen = reye_isopen - 1 if reye_isopen > 0 else 0
+
+            if leye_isopen >=5:
                 open_eye_time = time.time()
                 cv2.rectangle(img, (lx, ly), (lx+lw,ly+lw), (0, 255, 0), 2)
             else:
                 cv2.rectangle(img, (lx, ly), (lx+lw,ly+lw), (0, 0, 255), 2)
-            if outputs[0][0][0] * 0.1<outputs[0][0][1]:
-                cv2.rectangle(img, (rx, ry), (rx+rw,ry+rw), (0, 255, 0), 2)
+
+            if reye_isopen >=5:
                 open_eye_time = time.time()
-            else:                
+                cv2.rectangle(img, (rx, ry), (rx+rw,ry+rw), (0, 255, 0), 2)
+            else:
                 cv2.rectangle(img, (rx, ry), (rx+rw,ry+rw), (0, 0, 255), 2)
-    
+
             if (time.time() - open_eye_time) > 3:
-                if random.random() > 0.5:
-                    fa = "2.mp3"
-                else:
-                    fa = "3.mp3"
-
-                alert(fa)
+                audio_run("0225.mp3", 1)
+        
+            else:
+                audio_run("", 0)
 
 
+
+        img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        # plt.imshow(img_rgb)
+        # plt.show(block=False)
         cv2.imshow("165", img)
         ch = cv2.waitKey(1)
         if ch == 27:
             break
+
+        # time_diff = new_frame_time - prev_frame_time
+        # fps = 1 / time_diff
+    
+        # prev_frame_time = new_frame_time
+        # print ("FPS: ", fps)
+
